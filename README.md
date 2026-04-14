@@ -180,3 +180,148 @@ def transform(raw: dict, fetch_date: date) -> pd.DataFrame:
     return df
 
 ```
+
+
+### 5. load.py — Write Partitioned Parquet
+
+```python
+# src/load.py
+import logging
+from pathlib import Path
+from datetime import date
+import pandas as pd
+
+logger = logging.getLogger(__name__)
+
+def load_local(df: pd.DataFrame, lake_root: str, dataset: str, partition_date: date) -> Path:
+    """Write DataFrame to partitioned Parquet on local filesystem."""
+    partition_path = Path(lake_root) / dataset / (
+        f"year={partition_date.year}/"
+        f"month={partition_date.month:02d}/"
+        f"day={partition_date.day:02d}"
+    )
+    partition_path.mkdir(parents=True, exist_ok=True)
+    output_file = partition_path / "data.parquet"
+    df.to_parquet(output_file, index=False, engine="pyarrow", compression="snappy")
+    logger.info(f"Written {len(df):,} rows → {output_file}")
+    return output_file
+
+
+def load_adls(df: pd.DataFrame, account: str, container: str, blob_path: str) -> None:
+    """Upload Parquet to ADLS Gen2 using DefaultAzureCredential."""
+    from azure.identity import DefaultAzureCredential
+    from azure.storage.filedatalake import DataLakeServiceClient
+    import io
+
+    buffer = io.BytesIO()
+    df.to_parquet(buffer, index=False, engine="pyarrow", compression="snappy")
+    buffer.seek(0)
+
+    credential = DefaultAzureCredential()
+    service = DataLakeServiceClient(
+        account_url=f"https://{account}.dfs.core.windows.net",
+        credential=credential,
+    )
+    fs = service.get_file_system_client(container)
+    file_client = fs.get_file_client(blob_path)
+    file_client.upload_data(buffer, overwrite=True)
+    logger.info(f"Uploaded → adls://{account}/{container}/{blob_path}")
+```
+
+### 6. pipeline.py
+
+```python
+# src/pipeline.py
+import logging
+from datetime import date, timedelta
+from config import CONFIG
+from extract import fetch_weather
+from transform import transform
+from load import load_local, load_adls
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger(__name__)
+
+DATASET = "open_meteo/ottawa"
+
+def run(start: date, end: date) -> None:
+    raw = fetch_weather(CONFIG.api_base_url, CONFIG.latitude, CONFIG.longitude, start, end)
+    df = transform(raw, fetch_date=date.today())
+
+    if CONFIG.use_adls:
+        blob_path = f"raw/{DATASET}/year={start.year}/month={start.month:02d}/data.parquet"
+        load_adls(df, CONFIG.adls_account, CONFIG.adls_container, blob_path)
+    else:
+        load_local(df, CONFIG.lake_root, DATASET, start)
+
+if __name__ == "__main__":
+    # Ingest last 30 days
+    end = date.today() - timedelta(days=1)
+    start = end - timedelta(days=29)
+    run(start, end)
+```
+
+### 7. Verify Parquet Output
+
+```python
+import pandas as pd
+
+df = pd.read_parquet("data/lake/raw/open_meteo/ottawa/year=2024/month=01/day=01/data.parquet")
+print(df.dtypes)
+print(df.head())
+```
+
+---
+
+## ADLS Gen2 Setup (Optional)
+
+```bash
+# Create storage account and container via Azure CLI
+az storage account create \
+  --name myportfoliolake \
+  --resource-group rg-portfolio \
+  --location canadacentral \
+  --sku Standard_LRS \
+  --kind StorageV2 \
+  --hierarchical-namespace true
+
+az storage fs create \
+  --name raw \
+  --account-name myportfoliolake
+```
+
+Authenticate locally with:
+
+```bash
+az login
+```
+
+---
+
+## Running
+
+```bash
+# Local mode
+uv run python src/pipeline.py
+
+# ADLS mode
+USE_ADLS=true uv run python src/pipeline.py
+```
+
+---
+
+## Stretch Goals
+
+* [ ] Parameterise via CLI: `--start 2024-01-01 --end 2024-01-31`
+* [ ] Add multiple city locations (loop over a config list)
+* [ ] Read back all partitions with `pd.read_parquet("data/lake/raw/", engine="pyarrow")`
+* [ ] Query with DuckDB: `SELECT AVG(temperature_2m) FROM read_parquet('data/lake/**/*.parquet')`
+* [ ] Schedule daily runs with GitHub Actions
+
+---
+
+## What to Show on GitHub
+
+* Sample Parquet file committed (small) or screenshot of partition structure
+* DuckDB query screenshot showing data can be read back
+* Diagram showing the partition layout
